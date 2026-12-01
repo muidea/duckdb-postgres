@@ -13,9 +13,14 @@ string PostgresFilterPushdown::CreateExpression(string &column_name, vector<uniq
 	vector<string> filter_entries;
 	for (auto &filter : filters) {
 		auto filter_str = TransformFilter(column_name, *filter, column_id);
-		if (!filter_str.empty()) {
-			filter_entries.push_back(std::move(filter_str));
+		if (filter_str.empty()) {
+			if (op == "OR") {
+				// Dropping one branch of an OR would falsely discard rows matching the omitted branch.
+				return string();
+			}
+			continue;
 		}
+		filter_entries.push_back(std::move(filter_str));
 	}
 	if (filter_entries.empty()) {
 		return string();
@@ -114,6 +119,9 @@ string PostgresFilterPushdown::TransformFilter(string &column_name, TableFilter 
 	}
 	case TableFilterType::OPTIONAL_FILTER: {
 		auto &optional_filter = filter.Cast<OptionalFilter>();
+		if (!optional_filter.child_filter) {
+			return string();
+		}
 		return TransformFilter(column_name, *optional_filter.child_filter, column_id);
 	}
 	case TableFilterType::IN_FILTER: {

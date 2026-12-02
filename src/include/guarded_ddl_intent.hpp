@@ -10,7 +10,18 @@ namespace duckdb {
 struct DDLColumnSpec {
   string name, type, default_kind, default_value;
   int32_t length = 0, precision = 0, scale = 0;
-  bool not_null = false, primary_key = false;
+  bool not_null = false, primary_key = false, identity = false;
+};
+
+struct DDLUniqueSpec {
+  string name;
+  vector<string> keys;
+};
+
+struct DDLCheckNode {
+  string kind, column_name, op, value_kind;
+  vector<string> values;
+  vector<int32_t> children;
 };
 
 struct GuardedDDLIntent {
@@ -23,13 +34,18 @@ struct GuardedDDLIntent {
   vector<string> columns, keys;
   string default_kind, default_value, constraint_name, constraint_kind,
       check_column, check_operator, check_value, reference_schema,
-      reference_table, identity_mode, primary_key_name;
-  vector<string> constraint_keys, reference_keys, primary_key_keys;
+      reference_table, identity_mode, primary_key_name, fk_on_delete,
+      fk_on_update;
+  vector<string> constraint_keys, reference_keys, primary_key_keys, key_orders;
   vector<DDLColumnSpec> column_specs;
+  vector<DDLUniqueSpec> unique_constraints;
+  vector<DDLCheckNode> check_nodes;
   static GuardedDDLIntent BindV4(const vector<Value> &input, bool mysql);
   static string ColumnTypeV6(const string &type, int32_t length,
                                int32_t precision, int32_t scale,
                                const string &product);
+  static string BuildCreateTableSQL(const GuardedDDLIntent &d,
+                                    bool has_attidentity);
   static GuardedDDLIntent BindV6(const vector<Value> &input,
                                  int32_t expected_contract,
                                  const string &product,

@@ -40,7 +40,7 @@ static unique_ptr<FunctionData> Bind(ClientContext &ctx, TableFunctionBindInput 
     data->product = function_name.substr(0, function_name.find('_'));
     if (data->product != POSTGRES_CRUD_PRODUCT && data->product != GREENPLUM_CRUD_PRODUCT && data->product != KINGBASE_CRUD_PRODUCT)
         throw BinderException("guarded source contract unavailable");
-    data->returning = function_name == "postgres_guarded_insert_returning_v1";
+    data->returning = function_name == data->product + "_guarded_insert_returning_v1";
     if (data->returning) {
         auto name=in.named_parameters.find("returning_name"), oid=in.named_parameters.find("returning_oid");
         if (name==in.named_parameters.end() || oid==in.named_parameters.end() || name->second.IsNull() || oid->second.IsNull()) throw BinderException("returned column unavailable");
@@ -192,14 +192,14 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
 }
 }
 void RegisterPostgresGuardedCRUD(ExtensionLoader &loader) {
-    TableFunction returning("postgres_guarded_insert_returning_v1",vector<LogicalType>(6,LogicalType::VARCHAR),Scan,Bind,Init);
-    returning.named_parameters["params"]=LogicalType::ANY;
-    returning.named_parameters["returning_name"]=LogicalType::VARCHAR;
-    returning.named_parameters["returning_oid"]=LogicalType::BIGINT;
-    returning.named_parameters["source_diagnostics"] = LogicalType::BOOLEAN;
-    loader.RegisterFunction(returning);
-
     for (auto &product : {POSTGRES_CRUD_PRODUCT, GREENPLUM_CRUD_PRODUCT, KINGBASE_CRUD_PRODUCT}) {
+        TableFunction returning(string(product) + "_guarded_insert_returning_v1",vector<LogicalType>(6,LogicalType::VARCHAR),Scan,Bind,Init);
+        returning.named_parameters["params"]=LogicalType::ANY;
+        returning.named_parameters["returning_name"]=LogicalType::VARCHAR;
+        returning.named_parameters["returning_oid"]=LogicalType::BIGINT;
+        returning.named_parameters["source_diagnostics"] = LogicalType::BOOLEAN;
+        loader.RegisterFunction(returning);
+
         TableFunction metadata(string(product) + "_crud_metadata_v1",{LogicalType::VARCHAR,LogicalType::VARCHAR,LogicalType::VARCHAR},Scan,Bind,Init);
         metadata.named_parameters["source_diagnostics"] = LogicalType::BOOLEAN;
         loader.RegisterFunction(metadata);

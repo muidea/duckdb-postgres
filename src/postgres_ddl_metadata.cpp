@@ -213,12 +213,30 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
           "SELECT "
           "EXISTS(SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='pg_catalog' AND p.proname='pg_control_system'),"
           "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_attribute'::regclass AND attname='attidentity' AND NOT attisdropped),"
-          "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_attribute'::regclass AND attname='attgenerated' AND NOT attisdropped)"));
+          "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_attribute'::regclass AND attname='attgenerated' AND NOT attisdropped),"
+          "EXISTS(SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='pg_catalog' AND p.proname='json_build_object'),"
+          "EXISTS(SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='pg_catalog' AND p.proname='json_agg'),"
+          "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_database'::regclass AND attname='datcollate' AND NOT attisdropped),"
+          "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_attribute'::regclass AND attname='attcollation' AND NOT attisdropped),"
+          "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_constraint'::regclass AND attname='conindid' AND NOT attisdropped),"
+          "EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE n.nspname='pg_catalog' AND c.relname='gp_segment_configuration' AND a.attname='datadir' AND NOT a.attisdropped)"));
       if (!probe || PQresultStatus(probe.get()) != PGRES_TUPLES_OK || PQntuples(probe.get()) != 1)
         throw IOException("DDL metadata capability probe unavailable");
       const bool has_control_system = MetadataFlag(probe.get(), 0, 0);
       const bool has_attidentity = MetadataFlag(probe.get(), 0, 1);
       const bool has_attgenerated = MetadataFlag(probe.get(), 0, 2);
+      const bool has_json_build_object = MetadataFlag(probe.get(), 0, 3);
+      const bool has_json_agg = MetadataFlag(probe.get(), 0, 4);
+      const bool has_datcollate = MetadataFlag(probe.get(), 0, 5);
+      const bool has_attcollation = MetadataFlag(probe.get(), 0, 6);
+      const bool has_conindid = MetadataFlag(probe.get(), 0, 7);
+      const bool has_gp_seg_datadir = MetadataFlag(probe.get(), 0, 8);
+      if (!has_json_build_object || !has_json_agg || !has_datcollate || !has_attcollation || !has_conindid ||
+          (d.product == "greenplum" && !has_control_system && !has_gp_seg_datadir)) {
+        stage = "source_capability";
+        error = "0A000";
+        throw IOException("DDL source catalog capabilities are unsupported");
+      }
       string server_identity;
       if (has_control_system) {
         auto srv = wrap(PQexec(raw, "SELECT system_identifier::text FROM pg_catalog.pg_control_system()"));

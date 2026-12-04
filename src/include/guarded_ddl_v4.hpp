@@ -138,6 +138,9 @@ inline GuardedDDLIntent GuardedDDLIntent::BindV4(const vector<Value> &input,
       value = "NULL";
     else if (d.default_kind == "integer" && integer(d.default_value))
       value = d.default_value;
+    else if (d.default_kind == "decimal" &&
+             SimpleDecimalLiteral(d.default_value))
+      value = d.default_value;
     else if (d.default_kind == "boolean" &&
              (d.default_value == "true" || d.default_value == "false"))
       value = mysql ? (d.default_value == "true" ? "1" : "0")

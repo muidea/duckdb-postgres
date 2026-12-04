@@ -696,9 +696,22 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
     }
 
     if (!noop) {
+      string exec_sql = d.intent.sql;
+      if (d.intent.action == "create_table" && !has_attidentity) {
+        for (const auto &spec : d.intent.column_specs) {
+          if (spec.identity) {
+            exec_sql = GuardedDDLIntent::BuildCreateTableSQL(d.intent, false);
+            if (exec_sql.size() > 65536) {
+              error = "54000";
+              throw IOException("DDL statement limit exceeded");
+            }
+            break;
+          }
+        }
+      }
       stage = "source_execute";
       sent = true;
-      auto result = Wrap(PQexec(raw, d.intent.sql.c_str()));
+      auto result = Wrap(PQexec(raw, exec_sql.c_str()));
       if (!OK(result.get())) {
         source=SourceError(result.get(), d.product); error = ErrorState(result.get());
         throw IOException("DDL execution failed");

@@ -64,7 +64,11 @@ static string CreateConjunctionExpr(const string &column_name, const vector<uniq
 	for (auto &child : children) {
 		auto part = TransformFilterExpr(column_name, *child, column_id);
 		if (part.empty()) {
-			return string();
+			if (op == "OR") {
+				// Dropping one branch of an OR would falsely discard rows matching the omitted branch.
+				return string();
+			}
+			continue;
 		}
 		parts.push_back(std::move(part));
 	}

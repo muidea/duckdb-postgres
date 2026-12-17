@@ -2,6 +2,7 @@
 
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_cancel_guard.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "storage/postgres_catalog.hpp"
@@ -54,10 +55,21 @@ static void PGExecuteFunction(ClientContext &context, TableFunctionInput &data_p
 		return;
 	}
 	auto &transaction = Transaction::Get(context, data.pg_catalog).Cast<PostgresTransaction>();
-	if (data.use_transaction) {
-		transaction.Query(data.query);
-	} else {
-		transaction.QueryWithoutTransaction(data.query);
+	PostgresCancelGuard cancel_guard(&context, transaction.GetConnectionRaw().GetConn());
+	try {
+		if (data.use_transaction) {
+			transaction.Query(data.query);
+		} else {
+			transaction.QueryWithoutTransaction(data.query);
+		}
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+	} catch (...) {
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		throw;
 	}
 
 	data.finished = true;

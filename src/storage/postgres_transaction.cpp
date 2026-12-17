@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "postgres_result.hpp"
+#include "postgres_cancel_guard.hpp"
 
 namespace duckdb {
 
@@ -76,7 +77,20 @@ PostgresConnection &PostgresTransaction::GetConnection() {
 	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
 		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
 		string query = GetBeginTransactionQuery();
-		con.Execute(query);
+		auto ctx_ptr = context.lock();
+		PostgresCancelGuard cancel_guard(ctx_ptr.get(), con.GetConn());
+		try {
+			con.Execute(query);
+			if (cancel_guard.WasCancelled()) {
+				throw InterruptException();
+			}
+		} catch (...) {
+			transaction_state = PostgresTransactionState::TRANSACTION_NOT_YET_STARTED;
+			if (cancel_guard.WasCancelled()) {
+				throw InterruptException();
+			}
+			throw;
+		}
 	}
 	return con;
 }
@@ -91,13 +105,28 @@ string PostgresTransaction::GetDSN() {
 
 unique_ptr<PostgresResult> PostgresTransaction::Query(const string &query) {
 	auto &con = GetConnectionRaw();
-	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
-		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
-		string transaction_start = GetBeginTransactionQuery();
-		transaction_start += ";\n";
-		return con.Query(transaction_start + query);
+	auto ctx_ptr = context.lock();
+	PostgresCancelGuard cancel_guard(ctx_ptr.get(), con.GetConn());
+	try {
+		unique_ptr<PostgresResult> res;
+		if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+			transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
+			string transaction_start = GetBeginTransactionQuery();
+			transaction_start += ";\n";
+			res = con.Query(transaction_start + query);
+		} else {
+			res = con.Query(query);
+		}
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		return res;
+	} catch (...) {
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		throw;
 	}
-	return con.Query(query);
 }
 
 unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const string &query) {
@@ -108,18 +137,46 @@ unique_ptr<PostgresResult> PostgresTransaction::QueryWithoutTransaction(const st
 	if (access_mode == AccessMode::READ_ONLY) {
 		throw std::runtime_error("Execution without a Transaction is not possible in Read Only Mode");
 	}
-	return con.Query(query);
+	auto ctx_ptr = context.lock();
+	PostgresCancelGuard cancel_guard(ctx_ptr.get(), con.GetConn());
+	try {
+		auto res = con.Query(query);
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		return res;
+	} catch (...) {
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		throw;
+	}
 }
 
 vector<unique_ptr<PostgresResult>> PostgresTransaction::ExecuteQueries(const string &queries) {
 	auto &con = GetConnectionRaw();
-	if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
-		transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
-		string transaction_start = GetBeginTransactionQuery();
-		transaction_start += ";\n";
-		return con.ExecuteQueries(transaction_start + queries);
+	auto ctx_ptr = context.lock();
+	PostgresCancelGuard cancel_guard(ctx_ptr.get(), con.GetConn());
+	try {
+		vector<unique_ptr<PostgresResult>> res;
+		if (transaction_state == PostgresTransactionState::TRANSACTION_NOT_YET_STARTED) {
+			transaction_state = PostgresTransactionState::TRANSACTION_STARTED;
+			string transaction_start = GetBeginTransactionQuery();
+			transaction_start += ";\n";
+			res = con.ExecuteQueries(transaction_start + queries);
+		} else {
+			res = con.ExecuteQueries(queries);
+		}
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		return res;
+	} catch (...) {
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		throw;
 	}
-	return con.ExecuteQueries(queries);
 }
 
 optional_ptr<CatalogEntry> PostgresTransaction::ReferenceEntry(shared_ptr<CatalogEntry> &entry) {

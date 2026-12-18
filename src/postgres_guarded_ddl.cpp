@@ -170,16 +170,19 @@ static bool PGFlag(PGresult *r, int row, int col) {
 }
 static vector<int32_t> ParseInt2Vector(const string &text) {
   vector<int32_t> out;
+  auto is_sep = [](char c) {
+    return c == ' ' || c == '\t' || c == ',' || c == '{' || c == '}';
+  };
   size_t i = 0;
   while (i < text.size()) {
-    while (i < text.size() && (text[i] == ' ' || text[i] == '\t')) {
+    while (i < text.size() && is_sep(text[i])) {
       i++;
     }
     if (i >= text.size()) {
       break;
     }
     size_t j = i;
-    while (j < text.size() && text[j] != ' ' && text[j] != '\t') {
+    while (j < text.size() && !is_sep(text[j])) {
       j++;
     }
     out.push_back(static_cast<int32_t>(std::stoi(text.substr(i, j - i))));
@@ -265,6 +268,7 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
       throw IOException("DDL source identity unavailable");
     }
     string version = PQgetvalue(identity.get(), 0, 1);
+    int server_version_num = std::stoi(PQgetvalue(identity.get(), 0, 2));
     if (string(PQgetvalue(identity.get(), 0, 0)) != d.intent.database ||
         !ProductIdentityMatches(d.product, version)) {
       error = "0A000";
@@ -281,8 +285,9 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
     auto settingsSQL =
         "SET LOCAL search_path=pg_catalog; SET LOCAL statement_timeout='" +
         timeout +
-        "'; "
-        "SET LOCAL lock_timeout='5s'; SET LOCAL "
+        "'; " +
+        string(server_version_num >= 90300 ? "SET LOCAL lock_timeout='5s'; " : "") +
+        "SET LOCAL "
         "standard_conforming_strings=on; SET LOCAL client_encoding='UTF8'; "
         "SET LOCAL timezone='UTC'; SET LOCAL datestyle='ISO,YMD'";
     auto settings = Wrap(PQexec(raw, settingsSQL.c_str()));
@@ -298,7 +303,10 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
         "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_class'::regclass AND attname='relispartition' AND NOT attisdropped),"
         "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_class'::regclass AND attname='relstorage' AND NOT attisdropped),"
         "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_attribute'::regclass AND attname='attidentity' AND NOT attisdropped),"
-        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_attribute'::regclass AND attname='attgenerated' AND NOT attisdropped)"));
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_attribute'::regclass AND attname='attgenerated' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_class'::regclass AND attname='relpersistence' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE n.nspname='pg_catalog' AND c.relname='gp_distribution_policy' AND a.attname='policytype' AND NOT a.attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid WHERE n.nspname='pg_catalog' AND c.relname='gp_distribution_policy' AND a.attname='attrnums' AND NOT a.attisdropped)"));
     if (!catalog_probe || PQresultStatus(catalog_probe.get()) != PGRES_TUPLES_OK || PQntuples(catalog_probe.get()) != 1) {
       source = SourceError(catalog_probe.get(), d.product);
       error = ErrorState(catalog_probe.get());
@@ -308,10 +316,20 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
     const bool has_relstorage = PGFlag(catalog_probe.get(), 0, 1);
     const bool has_attidentity = PGFlag(catalog_probe.get(), 0, 2);
     const bool has_attgenerated = PGFlag(catalog_probe.get(), 0, 3);
+    const bool has_relpersistence = PGFlag(catalog_probe.get(), 0, 4);
+    const bool has_gp_dist_policytype = PGFlag(catalog_probe.get(), 0, 5);
+    const bool has_gp_dist_attrnums = PGFlag(catalog_probe.get(), 0, 6);
     const string c_part_cond = has_relispartition ? " AND NOT c.relispartition" : "";
     const string t_part_cond = has_relispartition ? " AND NOT t.relispartition" : "";
+    const string c_persist_cond = has_relpersistence
+                                      ? " AND c.relpersistence='p'"
+                                      : " AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast_temp%'";
+    const string t_persist_cond = has_relpersistence
+                                      ? " AND t.relpersistence='p'"
+                                      : " AND n.nspname NOT LIKE 'pg_temp%' AND n.nspname NOT LIKE 'pg_toast_temp%'";
     const string c_stor_cond = (d.product == "greenplum" && has_relstorage) ? " AND c.relstorage='h'" : "";
     const string t_stor_cond = (d.product == "greenplum" && has_relstorage) ? " AND t.relstorage='h'" : "";
+    const string lock_prefix = server_version_num >= 80400 ? "LOCK TABLE ONLY " : "LOCK TABLE ";
     const string attid_expr = has_attidentity ? "a.attidentity::text" : "''::text";
     const string attgen_expr = has_attgenerated ? "a.attgenerated::text" : "''::text";
     const bool extended = (d.intent.contract_version == 6 || d.unified_v1);
@@ -363,8 +381,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
         const char *values[] = {d.intent.schema.c_str(), d.intent.name.c_str()};
         auto exists = Wrap(PQexecParams(raw,
             ("SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'" +
-             c_part_cond + c_stor_cond +
+             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'" +
+             c_persist_cond + c_part_cond + c_stor_cond +
              " AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid=c.oid OR h.inhparent=c.oid)")
                 .c_str(),
             2, nullptr, values, nullptr, nullptr, 0));
@@ -389,8 +407,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
         const char *tvalues[] = {d.intent.schema.c_str(), d.intent.name.c_str()};
         auto tbl = Wrap(PQexecParams(raw,
             ("SELECT c.oid::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'" +
-             c_part_cond + c_stor_cond +
+             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'" +
+             c_persist_cond + c_part_cond + c_stor_cond +
              " AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid=c.oid OR h.inhparent=c.oid)")
                 .c_str(),
             2, nullptr, tvalues, nullptr, nullptr, 0));
@@ -414,8 +432,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
         const char *tvalues[] = {d.intent.schema.c_str(), d.intent.name.c_str()};
         auto tbl = Wrap(PQexecParams(raw,
             ("SELECT c.oid::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'" +
-             c_part_cond + c_stor_cond +
+             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'" +
+             c_persist_cond + c_part_cond + c_stor_cond +
              " AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h WHERE h.inhrelid=c.oid OR h.inhparent=c.oid)")
                 .c_str(),
             2, nullptr, tvalues, nullptr, nullptr, 0));
@@ -442,7 +460,7 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
       stage = "source_lock";
       const auto target = KeywordHelper::WriteQuoted(d.intent.schema, '"') + "." +
                           KeywordHelper::WriteQuoted(d.intent.owner, '"');
-      auto lock = Wrap(PQexec(raw, ("LOCK TABLE ONLY " + target + " IN ACCESS EXCLUSIVE MODE").c_str()));
+      auto lock = Wrap(PQexec(raw, (lock_prefix + target + " IN ACCESS EXCLUSIVE MODE").c_str()));
       if (!OK(lock.get())) {
         source=SourceError(lock.get(), d.product); error = ErrorState(lock.get());
         throw IOException("DDL owner lock unavailable");
@@ -455,8 +473,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
            "JOIN pg_catalog.pg_index x ON x.indexrelid=i.oid "
            "JOIN pg_catalog.pg_class t ON t.oid=x.indrelid "
            "WHERE n.nspname=$1 AND i.relname=$2 AND i.relkind='i' "
-           "AND t.relnamespace=n.oid AND t.relname=$3 AND t.relkind='r' "
-           "AND t.relpersistence='p'" + t_part_cond + t_stor_cond +
+           "AND t.relnamespace=n.oid AND t.relname=$3 AND t.relkind='r'" +
+           t_persist_cond + t_part_cond + t_stor_cond +
            " AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits h "
            "WHERE h.inhrelid=t.oid OR h.inhparent=t.oid)").c_str(),
           3, nullptr, values, nullptr, nullptr, 0));
@@ -505,14 +523,13 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
           (d.intent.action == "drop_index" || d.intent.action == "rename_index" || d.intent.action == "reindex")
               ? "i"
               : "r";
-      const string rel_filter = (kind == "r") ? (c_part_cond + c_stor_cond) : c_part_cond;
+      const string rel_filter = c_persist_cond + (kind == "r" ? (c_part_cond + c_stor_cond) : c_part_cond);
       auto shape = Wrap(
           PQexecParams(raw,
                        ("SELECT 1 FROM pg_catalog.pg_class c JOIN "
                         "pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
                         "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='" +
-                        kind +
-                        "' AND c.relpersistence='p'" + rel_filter +
+                        kind + "'" + rel_filter +
                         " AND NOT EXISTS (SELECT 1 "
                         "FROM pg_catalog.pg_inherits h WHERE h.inhrelid=c.oid "
                         "OR h.inhparent=c.oid)")
@@ -543,8 +560,8 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
       const char *tvalues[] = {d.intent.schema.c_str(), d.intent.name.c_str()};
       auto tbl = Wrap(PQexecParams(raw,
           ("SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-           "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'" +
-           c_part_cond + c_stor_cond).c_str(),
+           "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'" +
+           c_persist_cond + c_part_cond + c_stor_cond).c_str(),
           2, nullptr, tvalues, nullptr, nullptr, 0));
       if (tbl && PQresultStatus(tbl.get()) == PGRES_TUPLES_OK && PQntuples(tbl.get()) == 1) {
         const auto target = KeywordHelper::WriteQuoted(d.intent.schema, '"') + "." +
@@ -565,12 +582,22 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
     if (!noop && d.product == "greenplum" && d.intent.action == "add_constraint" &&
         (d.intent.constraint_kind == "primary_key" || d.intent.constraint_kind == "unique")) {
       const char *tvalues[] = {d.intent.schema.c_str(), d.intent.name.c_str()};
-      auto pol = Wrap(PQexecParams(raw,
-          "SELECT c.oid::text, p.policytype::text, coalesce(p.distkey::text,'') "
-          "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-          "LEFT JOIN pg_catalog.gp_distribution_policy p ON p.localoid=c.oid "
-          "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'",
-          2, nullptr, tvalues, nullptr, nullptr, 0));
+      const char *pol_sql = has_gp_dist_policytype
+                                ? "SELECT c.oid::text, p.policytype::text, coalesce(p.distkey::text,'') "
+                                  "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+                                  "LEFT JOIN pg_catalog.gp_distribution_policy p ON p.localoid=c.oid "
+                                  "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'"
+                                : (has_gp_dist_attrnums
+                                       ? "SELECT c.oid::text, CASE WHEN p.attrnums IS NULL THEN 'r' ELSE 'p' END, coalesce(p.attrnums::text,'') "
+                                         "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
+                                         "LEFT JOIN pg_catalog.gp_distribution_policy p ON p.localoid=c.oid "
+                                         "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'"
+                                       : "");
+      if (!*pol_sql) {
+        error = "0A000";
+        throw IOException("Greenplum distribution catalog unavailable");
+      }
+      auto pol = Wrap(PQexecParams(raw, pol_sql, 2, nullptr, tvalues, nullptr, nullptr, 0));
       if (pol && PQresultStatus(pol.get()) == PGRES_TUPLES_OK && PQntuples(pol.get()) == 1) {
         string toid = PQgetvalue(pol.get(), 0, 0);
         string ptype = PQgetvalue(pol.get(), 0, 1);
@@ -603,14 +630,14 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
       const char *tvalues[] = {d.intent.schema.c_str(), d.intent.name.c_str()};
       auto tbl_pre = Wrap(PQexecParams(raw,
           ("SELECT c.oid::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-           "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'" +
-           c_part_cond + c_stor_cond).c_str(),
+           "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'" +
+           c_persist_cond + c_part_cond + c_stor_cond).c_str(),
           2, nullptr, tvalues, nullptr, nullptr, 0));
       if (tbl_pre && PQresultStatus(tbl_pre.get()) == PGRES_TUPLES_OK && PQntuples(tbl_pre.get()) == 1) {
         stage = "source_lock";
         const auto target = KeywordHelper::WriteQuoted(d.intent.schema, '"') + "." +
                             KeywordHelper::WriteQuoted(d.intent.name, '"');
-        auto lock = Wrap(PQexec(raw, ("LOCK TABLE ONLY " + target + " IN ACCESS EXCLUSIVE MODE").c_str()));
+        auto lock = Wrap(PQexec(raw, (lock_prefix + target + " IN ACCESS EXCLUSIVE MODE").c_str()));
         if (!OK(lock.get())) {
           source = SourceError(lock.get(), d.product);
           error = ErrorState(lock.get());
@@ -619,14 +646,14 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
         stage = "source_definition";
         auto tbl = Wrap(PQexecParams(raw,
             ("SELECT c.oid::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace "
-             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'" +
-             c_part_cond + c_stor_cond).c_str(),
+             "WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r'" +
+             c_persist_cond + c_part_cond + c_stor_cond).c_str(),
             2, nullptr, tvalues, nullptr, nullptr, 0));
         if (tbl && PQresultStatus(tbl.get()) == PGRES_TUPLES_OK && PQntuples(tbl.get()) == 1) {
           string toid = PQgetvalue(tbl.get(), 0, 0);
           const char *cvalues[] = {toid.c_str(), d.intent.column_name.c_str()};
           auto col = Wrap(PQexecParams(raw,
-              ("SELECT a.attnum::int4, a.atttypid::int8, a.atttypmod, " + attid_expr + ", " + attgen_expr +
+              ("SELECT a.attnum::int4, a.atttypid::text, a.atttypmod, " + attid_expr + ", " + attgen_expr +
                " FROM pg_catalog.pg_attribute a WHERE a.attrelid=$1::oid AND a.attname=$2 AND a.attnum>0 AND NOT a.attisdropped")
                   .c_str(),
               2, nullptr, cvalues, nullptr, nullptr, 0));
@@ -670,7 +697,7 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
             const char *dep_vals[] = {toid.c_str(), attnum_str.c_str()};
             auto dep = Wrap(PQexecParams(raw,
                 "SELECT "
-                "EXISTS(SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid=$1::oid AND ($2::int2 = ANY(i.indkey::int2[]))),"
+                "EXISTS(SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid=$1::oid AND ($2::text = ANY(pg_catalog.string_to_array(i.indkey::text, ' ')))),"
                 "EXISTS(SELECT 1 FROM pg_catalog.pg_constraint k WHERE (k.conrelid=$1::oid AND $2::int2 = ANY(k.conkey)) OR (k.confrelid=$1::oid AND $2::int2 = ANY(k.confkey))),"
                 "EXISTS(SELECT 1 FROM pg_catalog.pg_depend dep WHERE dep.refclassid='pg_catalog.pg_class'::regclass AND dep.refobjid=$1::oid AND dep.refobjsubid=$2::int4 AND dep.deptype IN ('n','a','i') AND NOT (dep.classid='pg_catalog.pg_attrdef'::regclass AND EXISTS(SELECT 1 FROM pg_catalog.pg_attrdef ad WHERE ad.oid=dep.objid AND ad.adrelid=$1::oid AND ad.adnum=$2::int2)))",
                 2, nullptr, dep_vals, nullptr, nullptr, 0));
@@ -685,9 +712,16 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
             }
             if (d.product == "greenplum") {
               const char *dist_vals[] = {toid.c_str()};
-              auto dist = Wrap(PQexecParams(raw,
-                  "SELECT coalesce(p.distkey::text,'') FROM pg_catalog.gp_distribution_policy p WHERE p.localoid=$1::oid",
-                  1, nullptr, dist_vals, nullptr, nullptr, 0));
+              const char *dist_sql = has_gp_dist_policytype
+                                         ? "SELECT coalesce(p.distkey::text,'') FROM pg_catalog.gp_distribution_policy p WHERE p.localoid=$1::oid"
+                                         : (has_gp_dist_attrnums
+                                                ? "SELECT coalesce(p.attrnums::text,'') FROM pg_catalog.gp_distribution_policy p WHERE p.localoid=$1::oid"
+                                                : "");
+              if (!*dist_sql) {
+                error = "0A000";
+                throw IOException("Greenplum distribution catalog unavailable");
+              }
+              auto dist = Wrap(PQexecParams(raw, dist_sql, 1, nullptr, dist_vals, nullptr, nullptr, 0));
               if (!dist || PQresultStatus(dist.get()) != PGRES_TUPLES_OK) {
                 source = SourceError(dist.get(), d.product);
                 error = ErrorState(dist.get());
@@ -717,6 +751,10 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
       if (extended && d.intent.action == "create_table" && !has_attidentity) {
         for (const auto &spec : d.intent.column_specs) {
           if (spec.identity) {
+            if (spec.type == "smallint" && server_version_num < 90200) {
+              error = "0A000";
+              throw IOException("DDL SMALLSERIAL requires PostgreSQL 9.2+");
+            }
             exec_sql = GuardedDDLIntent::BuildCreateTableSQL(d.intent, false);
             if (exec_sql.size() > 65536) {
               error = "54000";
@@ -725,6 +763,15 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
             break;
           }
         }
+      }
+      if (d.intent.action == "truncate" && server_version_num < 80400) {
+        if (d.intent.identity_mode == "restart") {
+          error = "0A000";
+          throw IOException("DDL TRUNCATE RESTART IDENTITY requires PostgreSQL 8.4+");
+        }
+        const auto target = KeywordHelper::WriteQuoted(d.intent.schema, '"') + "." +
+                            KeywordHelper::WriteQuoted(d.intent.name, '"');
+        exec_sql = "TRUNCATE TABLE " + target + " RESTRICT";
       }
       stage = "source_execute";
       sent = true;

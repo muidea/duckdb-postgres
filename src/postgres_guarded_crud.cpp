@@ -192,7 +192,9 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
     auto idx_probe = wrap(PQexec(raw,
         "SELECT "
         "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::regclass AND attname='indisvalid' AND NOT attisdropped),"
-        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::regclass AND attname='indisready' AND NOT attisdropped)"));
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::regclass AND attname='indisready' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_constraint'::regclass AND attname='conislocal' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_constraint'::regclass AND attname='coninhcount' AND NOT attisdropped)"));
     if (!idx_probe || PQresultStatus(idx_probe.get()) != PGRES_TUPLES_OK || PQntuples(idx_probe.get()) != 1) {
         source = SourceError(idx_probe.get(), GREENPLUM_CRUD_PRODUCT);
         if (error.empty()) error = ErrorState(idx_probe.get());
@@ -200,6 +202,8 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
     }
     const string indvalid_expr = CRUDFlag(idx_probe.get(), 0, 0) ? "x.indisvalid::text" : "'true'::text";
     const string indready_expr = CRUDFlag(idx_probe.get(), 0, 1) ? "x.indisready::text" : "'true'::text";
+    const string conislocal_expr = CRUDFlag(idx_probe.get(), 0, 2) ? "x.conislocal::text" : "'true'::text";
+    const string coninhcount_expr = CRUDFlag(idx_probe.get(), 0, 3) ? "x.coninhcount::text" : "'0'::text";
 
     const char *oid_args[] = {rel_oid.c_str()};
     const string idx_sql =
@@ -271,18 +275,18 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
     }
     index_facts_json += "]";
 
-    auto con_res = wrap(PQexecParams(raw,
+    const string con_sql =
         "SELECT x.oid::pg_catalog.text,x.xmin::pg_catalog.text,"
         "coalesce((SELECT d.objid::pg_catalog.text FROM pg_catalog.pg_depend d "
         "JOIN pg_catalog.pg_index i ON i.indexrelid=d.objid "
         "WHERE d.classid='pg_catalog.pg_class'::regclass AND d.refclassid='pg_catalog.pg_constraint'::regclass "
         "AND d.refobjid=x.oid AND d.deptype='i' ORDER BY d.objid LIMIT 1),'0'),"
         "x.contype::text,x.conrelid::pg_catalog.text,x.confrelid::pg_catalog.text,"
-        "x.condeferrable::text,x.condeferred::text,x.conislocal::text,x.coninhcount::text,"
+        "x.condeferrable::text,x.condeferred::text," + conislocal_expr + "," + coninhcount_expr + ","
         "x.conname::text,coalesce(x.conkey::text,''),coalesce(x.confkey::text,'') "
         "FROM pg_catalog.pg_constraint x WHERE x.conrelid=$1::oid OR x.confrelid=$1::oid "
-        "ORDER BY x.oid LIMIT 257",
-        1, nullptr, oid_args, nullptr, nullptr, 0));
+        "ORDER BY x.oid LIMIT 257";
+    auto con_res = wrap(PQexecParams(raw, con_sql.c_str(), 1, nullptr, oid_args, nullptr, nullptr, 0));
     if (!con_res || PQresultStatus(con_res.get()) != PGRES_TUPLES_OK) {
         source = SourceError(con_res.get(), GREENPLUM_CRUD_PRODUCT);
         if (error.empty()) error = ErrorState(con_res.get());

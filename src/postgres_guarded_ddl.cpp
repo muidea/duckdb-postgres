@@ -1,3 +1,4 @@
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
@@ -269,8 +270,13 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
     }
     string version = PQgetvalue(identity.get(), 0, 1);
     int server_version_num = std::stoi(PQgetvalue(identity.get(), 0, 2));
-    if (string(PQgetvalue(identity.get(), 0, 0)) != d.intent.database ||
-        !ProductIdentityMatches(d.product, version)) {
+    const string observed_database = PQgetvalue(identity.get(), 0, 0);
+    const bool database_matches =
+        d.product == "kingbasees"
+            ? (!observed_database.empty() &&
+               StringUtil::Upper(observed_database) == StringUtil::Upper(d.intent.database))
+            : observed_database == d.intent.database;
+    if (!database_matches || !ProductIdentityMatches(d.product, version)) {
       error = "0A000";
       throw IOException("DDL source not certified");
     }

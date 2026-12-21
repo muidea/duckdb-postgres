@@ -1,4 +1,5 @@
 #include "duckdb.hpp"
+#include "fqe_fetch_metrics.hpp"
 
 #include <libpq-fe.h>
 
@@ -555,10 +556,12 @@ static void PostgresScan(ClientContext &context, TableFunctionInput &data, DataC
 
 	if (gstate.collection) {
 		gstate.collection->Scan(gstate.scan_state, output);
+		FQERecordFetchMetrics(context, "fqe_postgres_fetch_metrics", output);
 		return;
 	}
 	auto &local_state = data.local_state->Cast<PostgresLocalState>();
 	local_state.ScanChunk(context, bind_data, gstate, output);
+	FQERecordFetchMetrics(context, "fqe_postgres_fetch_metrics", output);
 }
 
 static OperatorPartitionData PostgresGetPartitionData(ClientContext &context, TableFunctionGetPartitionInput &input) {

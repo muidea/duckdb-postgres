@@ -36,6 +36,10 @@ bool PostgresUtils::IsKingbaseOracleDate(const PostgresTypeData &input) {
 	return IsKingbaseOracleDateMetadata(input.type_name, input.type_schema, input.type_oid, input.type_len);
 }
 
+bool PostgresUtils::IsKingbaseDatetime(const PostgresTypeData &input) {
+	return IsKingbaseDatetimeMetadata(input.type_name, input.type_schema, input.type_oid, input.type_len);
+}
+
 PGconn *PostgresUtils::PGConnect(const string &dsn) {
 	PGconn *conn = PQconnectdb(dsn.c_str());
 
@@ -153,6 +157,10 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 		                                     type_info.elem_oid)) {
 			child_type_info.type_oid = KINGBASE_SYSDATEOID;
 			child_type_info.type_len = 8;
+		} else if (IsKingbaseDatetimeArrayMetadata(pgtypename, type_info.type_schema, type_info.type_oid,
+		                                           type_info.elem_oid)) {
+			child_type_info.type_oid = KINGBASE_DATETIMEOID;
+			child_type_info.type_len = 8;
 		} else {
 			child_type_info.type_oid = type_info.elem_oid;
 		}
@@ -220,6 +228,9 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 	} else if (pgtypename == "timetz") {
 		return LogicalType::TIME_TZ;
 	} else if (pgtypename == "timestamp") {
+		return LogicalType::TIMESTAMP;
+	} else if (IsKingbaseDatetime(type_info)) {
+		postgres_type.oid = type_info.type_oid ? type_info.type_oid : KINGBASE_DATETIMEOID;
 		return LogicalType::TIMESTAMP;
 	} else if (pgtypename == "timestamptz") {
 		return LogicalType::TIMESTAMP_TZ;

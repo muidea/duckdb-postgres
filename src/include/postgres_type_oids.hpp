@@ -194,3 +194,5 @@
 // KingbaseES Oracle-mode sys.date (8-byte timestamp_send) and its array sys._date
 #define KINGBASE_SYSDATEOID             8020
 #define KINGBASE_SYSDATEARRAYOID        8021
+// KingbaseES Oracle/MySQL-mode datetime (8-byte timestamp_send)
+#define KINGBASE_DATETIMEOID            4189

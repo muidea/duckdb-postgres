@@ -2,6 +2,8 @@
 #include <iostream>
 
 int main() {
+	using duckdb::IsKingbaseDatetimeArrayMetadata;
+	using duckdb::IsKingbaseDatetimeMetadata;
 	using duckdb::IsKingbaseOracleDateArrayMetadata;
 	using duckdb::IsKingbaseOracleDateMetadata;
 	using duckdb::NormalizeDuckDBBCToPostgres;
@@ -60,6 +62,20 @@ int main() {
 	    IsKingbaseOracleDateArrayMetadata("_date", "pg_catalog", 1182, 1082)) {
 		std::cerr << "KingbaseES sys.date classification mismatch\n";
 		return 8;
+	}
+
+	// KingbaseES datetime / _datetime metadata classification
+	if (!IsKingbaseDatetimeMetadata("datetime", "sys", 4189, 8) ||
+	    !IsKingbaseDatetimeMetadata("datetime", "pg_catalog", 4189, 8) ||
+	    !IsKingbaseDatetimeMetadata("datetime", "sys", 0, 8) ||
+	    !IsKingbaseDatetimeMetadata("datetime", "", 4189, 8) ||
+	    IsKingbaseDatetimeMetadata("datetime", "public", 99999, 8) ||
+	    IsKingbaseDatetimeMetadata("datetime", "sys", 99999, 4) ||
+	    IsKingbaseDatetimeMetadata("timestamp", "pg_catalog", 1114, 8) ||
+	    !IsKingbaseDatetimeArrayMetadata("_datetime", "sys", 4190, 4189) ||
+	    IsKingbaseDatetimeArrayMetadata("_datetime", "public", 99999, 99998)) {
+		std::cerr << "KingbaseES datetime classification mismatch\n";
+		return 9;
 	}
 
 	std::cout << "PostgreSQL temporal text helper passed\n";

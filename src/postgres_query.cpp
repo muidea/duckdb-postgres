@@ -133,7 +133,10 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		// resolver as attached scans (including enums, domains and composites).
 		if (type_schema_name != "pg_catalog" && !PostgresUtils::IsKingbaseOracleDate(type_data) &&
 		    !IsKingbaseOracleDateArrayMetadata(type_data.type_name, type_data.type_schema, type_data.type_oid,
-		                                       type_data.elem_oid)) {
+		                                       type_data.elem_oid) &&
+		    !PostgresUtils::IsKingbaseDatetime(type_data) &&
+		    !IsKingbaseDatetimeArrayMetadata(type_data.type_name, type_data.type_schema, type_data.type_oid,
+		                                     type_data.elem_oid)) {
 			auto schema = pg_catalog.GetSchema(context, type_schema_name, OnEntryNotFound::RETURN_NULL);
 			if (schema) {
 				type_schema = &schema->Cast<PostgresSchemaEntry>();

@@ -173,4 +173,85 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 	return result;
 }
 
+bool PostgresFilterPushdown::CanPushFilter(const TableFilter &filter, column_t column_id) {
+	switch (filter.filter_type) {
+	case TableFilterType::IS_NULL:
+	case TableFilterType::IS_NOT_NULL:
+		return true;
+	case TableFilterType::CONSTANT_COMPARISON: {
+		auto &constant_filter = filter.Cast<ConstantFilter>();
+		switch (constant_filter.comparison_type) {
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOTEQUAL:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			return true;
+		default:
+			return false;
+		}
+	}
+	case TableFilterType::IN_FILTER: {
+		auto &in_filter = filter.Cast<InFilter>();
+		return !in_filter.values.empty();
+	}
+	case TableFilterType::CONJUNCTION_AND: {
+		auto &conjunction_filter = filter.Cast<ConjunctionAndFilter>();
+		if (conjunction_filter.child_filters.empty()) {
+			return false;
+		}
+		for (auto &child : conjunction_filter.child_filters) {
+			if (!child || !CanPushFilter(*child, column_id)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case TableFilterType::CONJUNCTION_OR: {
+		auto &conjunction_filter = filter.Cast<ConjunctionOrFilter>();
+		if (conjunction_filter.child_filters.empty()) {
+			return false;
+		}
+		for (auto &child : conjunction_filter.child_filters) {
+			if (!child || !CanPushFilter(*child, column_id)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case TableFilterType::OPTIONAL_FILTER: {
+		auto &optional_filter = filter.Cast<OptionalFilter>();
+		return optional_filter.child_filter != nullptr && CanPushFilter(*optional_filter.child_filter, column_id);
+	}
+	case TableFilterType::STRUCT_EXTRACT: {
+		auto &struct_filter = filter.Cast<StructFilter>();
+		return struct_filter.child_filter != nullptr && CanPushFilter(*struct_filter.child_filter, column_id);
+	}
+	case TableFilterType::DYNAMIC_FILTER:
+	default:
+		return false;
+	}
+}
+
+bool PostgresFilterPushdown::CanPushAllFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
+                                               const vector<string> &names, const vector<string> &casts) {
+	if (!filters || filters->filters.empty()) {
+		return true;
+	}
+	for (auto &entry : filters->filters) {
+		if (entry.first >= column_ids.size()) {
+			return false;
+		}
+		auto column_id = column_ids[entry.first];
+		if (!IsVirtualColumn(column_id) && column_id >= names.size()) {
+			return false;
+		}
+		if (!entry.second || !CanPushFilter(*entry.second, column_id)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 } // namespace duckdb

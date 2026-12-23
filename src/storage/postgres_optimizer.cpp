@@ -5,6 +5,7 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
 #include "storage/postgres_catalog.hpp"
+#include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
 
 namespace duckdb {
@@ -55,6 +56,16 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 		auto &bind_data = get.bind_data->Cast<PostgresBindData>();
 		if (bind_data.max_threads != 1 || !bind_data.can_use_main_thread) {
 			// cannot push down limit/offset if we are not using the main thread
+			OptimizePostgresScanLimitPushdown(op->children[0]);
+			return;
+		}
+		vector<column_t> column_ids;
+		column_ids.reserve(get.GetColumnIds().size());
+		for (auto &col : get.GetColumnIds()) {
+			column_ids.push_back(col.GetPrimaryIndex());
+		}
+		vector<string> empty_casts(bind_data.names.size());
+		if (!PostgresFilterPushdown::CanPushAllFilters(column_ids, &get.table_filters, bind_data.names, empty_casts)) {
 			OptimizePostgresScanLimitPushdown(op->children[0]);
 			return;
 		}

@@ -362,6 +362,16 @@ static void Scan(ClientContext &ctx, TableFunctionInput &in, DataChunk &out) {
             throw IOException("DDL empty string default is NULL in oracle mode");
           }
         }
+        for (const auto &nd : d.intent.check_nodes) {
+          if (nd.value_kind == "string") {
+            for (const auto &v : nd.values) {
+              if (v.empty()) {
+                error = "0A000";
+                throw IOException("DDL empty string literal in CHECK is NULL in oracle mode");
+              }
+            }
+          }
+        }
       }
     }
     if (d.product == "greenplum" && d.intent.action == "add_constraint" && d.intent.constraint_kind == "foreign_key") {

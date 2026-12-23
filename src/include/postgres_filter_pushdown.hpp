@@ -18,8 +18,11 @@ class PostgresFilterPushdown {
 public:
 	static string TransformFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
 	                               const vector<string> &names, const vector<string> &casts);
+	static bool CanPushAllFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
+	                              const vector<string> &names, const vector<string> &casts);
 
 private:
+	static bool CanPushFilter(const TableFilter &filter, column_t column_id);
 	static string TransformCTIDLiteral(const Value &val);
 	static string TransformConstantFilter(string &column_name, ConstantFilter &filter, column_t column_id);
 	static string TransformFilter(string &column_name, TableFilter &filter, column_t column_id);

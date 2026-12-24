@@ -4,6 +4,7 @@
 #include "storage/postgres_optimizer.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
@@ -20,6 +21,13 @@ static void OptimizePostgresScanLimitPushdown(unique_ptr<LogicalOperator> &op) {
 		reference<LogicalOperator> child = *op->children[0];
 
 		while (child.get().type == LogicalOperatorType::LOGICAL_PROJECTION) {
+			auto &proj = child.get().Cast<LogicalProjection>();
+			for (auto &expr : proj.expressions) {
+				if (expr->IsVolatile() || expr->CanThrow()) {
+					OptimizePostgresScanLimitPushdown(op->children[0]);
+					return;
+				}
+			}
 			child = *child.get().children[0];
 		}
 
@@ -114,8 +122,6 @@ void GatherPostgresScans(LogicalOperator &op, PostgresOperators &result) {
 }
 
 void PostgresOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-	// look at query plan and check if we can find LIMIT/OFFSET to pushdown
-	OptimizePostgresScanLimitPushdown(plan);
 	// look at the query plan and check if we can enable streaming query scans
 	PostgresOperators operators;
 	GatherPostgresScans(*plan, operators);
@@ -169,6 +175,9 @@ void PostgresOptimizer::Optimize(OptimizerExtensionInput &input, unique_ptr<Logi
 			bind_data.max_threads = MinValue(bind_data.max_threads, max_threads_per_scan);
 		}
 	}
+	// look at query plan and check if we can find LIMIT/OFFSET to pushdown
+	// after streaming and can_use_main_thread decisions have been finalized.
+	OptimizePostgresScanLimitPushdown(plan);
 }
 
 } // namespace duckdb

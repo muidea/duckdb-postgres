@@ -1,4 +1,5 @@
 #include "postgres_utils.hpp"
+#include "postgres_source_error.hpp"
 #include "storage/postgres_schema_entry.hpp"
 #include "storage/postgres_transaction.hpp"
 #include "postgres_temporal_text.hpp"
@@ -20,7 +21,7 @@ bool PostgresUtils::ConfigureSessionTemporalSettings(PGconn *conn, string *error
 		PGresult *res = PQexec(conn, stmt);
 		if (!res || PQresultStatus(res) != PGRES_COMMAND_OK) {
 			if (error_message) {
-				*error_message = res ? string(PQresultErrorMessage(res)) : string(PQerrorMessage(conn));
+				*error_message = PostgresQueryErrorMessage(res, conn, "source_connect", stmt);
 			}
 			if (res) {
 				PQclear(res);
@@ -36,22 +37,26 @@ bool PostgresUtils::IsKingbaseOracleDate(const PostgresTypeData &input) {
 	return IsKingbaseOracleDateMetadata(input.type_name, input.type_schema, input.type_oid, input.type_len);
 }
 
+bool PostgresUtils::IsKingbaseDatetime(const PostgresTypeData &input) {
+	return IsKingbaseDatetimeMetadata(input.type_name, input.type_schema, input.type_oid, input.type_len);
+}
+
 PGconn *PostgresUtils::PGConnect(const string &dsn) {
 	PGconn *conn = PQconnectdb(dsn.c_str());
 
 	if (!conn) {
-		throw IOException("Unable to connect to Postgres at %s: PQconnectdb returned no connection", dsn);
+		throw IOException("%s", PostgresQueryErrorMessage(nullptr, nullptr, "source_connect", ""));
 	}
 	if (PQstatus(conn) == CONNECTION_BAD) {
-		auto error_message = string(PQerrorMessage(conn));
+		auto diagnostic = PostgresQueryErrorMessage(nullptr, conn, "source_connect", "");
 		PQfinish(conn);
-		throw IOException("Unable to connect to Postgres at %s: %s", dsn, error_message);
+		throw IOException("%s", diagnostic);
 	}
 	PQsetNoticeProcessor(conn, PGNoticeProcessor, nullptr);
 	string temporal_error;
 	if (!ConfigureSessionTemporalSettings(conn, &temporal_error)) {
 		PQfinish(conn);
-		throw IOException("Unable to configure Postgres session temporal settings at %s: %s", dsn, temporal_error);
+		throw IOException("%s", temporal_error);
 	}
 	return conn;
 }
@@ -151,6 +156,10 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 		                                     type_info.elem_oid)) {
 			child_type_info.type_oid = KINGBASE_SYSDATEOID;
 			child_type_info.type_len = 8;
+		} else if (IsKingbaseDatetimeArrayMetadata(pgtypename, type_info.type_schema, type_info.type_oid,
+		                                           type_info.elem_oid)) {
+			child_type_info.type_oid = KINGBASE_DATETIMEOID;
+			child_type_info.type_len = 8;
 		} else {
 			child_type_info.type_oid = type_info.elem_oid;
 		}
@@ -218,6 +227,9 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 	} else if (pgtypename == "timetz") {
 		return LogicalType::TIME_TZ;
 	} else if (pgtypename == "timestamp") {
+		return LogicalType::TIMESTAMP;
+	} else if (IsKingbaseDatetime(type_info)) {
+		postgres_type.oid = type_info.type_oid ? type_info.type_oid : KINGBASE_DATETIMEOID;
 		return LogicalType::TIMESTAMP;
 	} else if (pgtypename == "timestamptz") {
 		return LogicalType::TIMESTAMP_TZ;

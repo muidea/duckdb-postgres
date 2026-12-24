@@ -2,6 +2,7 @@
 #include "duckdb.hpp"
 
 #include "postgres_scanner.hpp"
+#include "fqe_fetch_metrics.hpp"
 #include "postgres_storage.hpp"
 #include "postgres_scanner_extension.hpp"
 #include "postgres_binary_copy.hpp"
@@ -234,6 +235,13 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	PostgresQueryFunction query_func;
 	loader.RegisterFunction(query_func);
+	static auto bind_fn = +[](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &return_types,
+	                          vector<Identifier> &names) -> unique_ptr<FunctionData> {
+		names = {"rows_fetched", "bytes_fetched"};
+		return_types = {LogicalType::BIGINT, LogicalType::BIGINT};
+		return make_uniq<FQEFetchMetricsBindData>("fqe_postgres_fetch_metrics");
+	};
+	RegisterFQEFetchMetricsFunction(loader, "postgres_fetch_metrics", bind_fn);
 
 	PostgresExecuteFunction execute_func;
 	loader.RegisterFunction(execute_func);

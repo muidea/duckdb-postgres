@@ -232,4 +232,117 @@ string PostgresFilterPushdown::TransformFilters(const vector<column_t> &column_i
 	return result;
 }
 
+bool PostgresFilterPushdown::CanPushFilterExpr(const Expression &expr, column_t column_id) {
+	if (BoundComparisonExpression::IsComparison(expr)) {
+		auto &cmp = expr.Cast<BoundFunctionExpression>();
+		auto cmp_type = cmp.GetExpressionType();
+		switch (cmp_type) {
+		case ExpressionType::COMPARE_EQUAL:
+		case ExpressionType::COMPARE_NOTEQUAL:
+		case ExpressionType::COMPARE_LESSTHAN:
+		case ExpressionType::COMPARE_GREATERTHAN:
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			break;
+		default:
+			return false;
+		}
+		auto &left = BoundComparisonExpression::Left(cmp);
+		auto &right = BoundComparisonExpression::Right(cmp);
+		string target;
+		return (ExtractColumnTarget("c", left, target) && right.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) ||
+		       (left.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && ExtractColumnTarget("c", right, target));
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		auto &conj = expr.Cast<BoundConjunctionExpression>();
+		auto &children = conj.GetChildren();
+		if (children.empty()) {
+			return false;
+		}
+		for (auto &child : children) {
+			if (!child || !CanPushFilterExpr(*child, column_id)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		auto &op = expr.Cast<BoundOperatorExpression>();
+		auto &children = op.GetChildren();
+		string target;
+		if (children.empty() || !ExtractColumnTarget("c", *children[0], target)) {
+			return false;
+		}
+		switch (op.GetExpressionType()) {
+		case ExpressionType::OPERATOR_IS_NULL:
+		case ExpressionType::OPERATOR_IS_NOT_NULL:
+			return true;
+		case ExpressionType::COMPARE_IN: {
+			if (children.size() <= 1) {
+				return false;
+			}
+			for (idx_t i = 1; i < children.size(); i++) {
+				if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+					return false;
+				}
+			}
+			return true;
+		}
+		default:
+			return false;
+		}
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &func = expr.Cast<BoundFunctionExpression>();
+		if (func.Function().GetName() == OptionalFilterScalarFun::NAME && func.BindInfo()) {
+			auto &data = func.BindInfo()->Cast<OptionalFilterFunctionData>();
+			return data.child_filter_expr != nullptr && CanPushFilterExpr(*data.child_filter_expr, column_id);
+		}
+		if (func.Function().GetName() == SelectivityOptionalFilterScalarFun::NAME && func.BindInfo()) {
+			auto &data = func.BindInfo()->Cast<SelectivityOptionalFilterFunctionData>();
+			return data.child_filter_expr != nullptr && CanPushFilterExpr(*data.child_filter_expr, column_id);
+		}
+		if (func.Function().GetName() == DynamicFilterScalarFun::NAME) {
+			return false;
+		}
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
+bool PostgresFilterPushdown::CanPushFilter(const TableFilter &filter, column_t column_id) {
+	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
+		auto &expr_filter = filter.Cast<ExpressionFilter>();
+		return expr_filter.expr != nullptr && CanPushFilterExpr(*expr_filter.expr, column_id);
+	}
+	return false;
+}
+
+bool PostgresFilterPushdown::CanPushAllFilters(const vector<column_t> &column_ids, optional_ptr<TableFilterSet> filters,
+                                               const vector<string> &names, const vector<string> &casts) {
+	if (!filters || !filters->HasFilters()) {
+		return true;
+	}
+	if (filters->HasMultiColumnFilters()) {
+		return false;
+	}
+	for (auto &entry : *filters) {
+		auto col_idx = entry.GetIndex().GetIndexUnsafe();
+		if (col_idx >= column_ids.size()) {
+			return false;
+		}
+		auto column_id = column_ids[col_idx];
+		if (!IsVirtualColumn(column_id) && column_id >= names.size()) {
+			return false;
+		}
+		if (!CanPushFilter(entry.Filter(), column_id)) {
+			return false;
+		}
+	}
+	return true;
+}
+
 } // namespace duckdb

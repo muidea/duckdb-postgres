@@ -30,6 +30,8 @@ public:
 
 	PostgresConnection &GetConnectionWithoutTransaction();
 	PostgresConnection &GetConnection();
+	//! Retrieves the connection **without** starting a transaction if none is active
+	PostgresConnection &GetConnectionRaw();
 	ClientContext &GetContext();
 
 	string GetDSN();
@@ -53,9 +55,6 @@ private:
 	reference_map_t<CatalogEntry, shared_ptr<CatalogEntry>> referenced_entries;
 
 private:
-	//! Retrieves the connection **without** starting a transaction if none is active
-	PostgresConnection &GetConnectionRaw();
-
 	string GetBeginTransactionQuery();
 };
 

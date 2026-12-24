@@ -5,6 +5,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_cancel_guard.hpp"
 #include "postgres_temporal_text.hpp"
 #include "storage/postgres_catalog.hpp"
 #include "storage/postgres_schema_entry.hpp"
@@ -52,49 +53,66 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 	auto &con = use_transaction ? transaction.GetConnection() : transaction.GetConnectionWithoutTransaction();
 
 	auto conn = con.GetConn();
-	// prepare execution of the query to figure out the result types and names
-	auto prepared = PQprepare(conn, "", sql.c_str(), 0, nullptr);
-	PostgresResult prepared_wrapper(prepared);
-	if (!prepared) {
-		throw IOException("%s", PostgresQueryErrorMessage(nullptr, conn, "source_prepare", sql));
-	}
-	if (PQresultStatus(prepared) != PGRES_COMMAND_OK) {
-		throw IOException("%s", PostgresQueryErrorMessage(prepared, conn, "source_prepare", sql));
-	}
-	// use describe_prepared
-	auto describe_prepared = PQdescribePrepared(conn, "");
-	PostgresResult describe_wrapper(describe_prepared);
-	if (!describe_prepared || PQresultStatus(describe_prepared) != PGRES_COMMAND_OK) {
-		throw IOException("%s", PostgresQueryErrorMessage(describe_prepared, conn, "source_describe", sql));
+	PGresult *describe_prepared = nullptr;
+	unique_ptr<PostgresResult> describe_wrapper;
+	unique_ptr<PostgresResult> metadata;
+	{
+		PostgresCancelGuard cancel_guard(&context, conn);
+		try {
+			// prepare execution of the query to figure out the result types and names
+			auto prepared = PQprepare(conn, "", sql.c_str(), 0, nullptr);
+			PostgresResult prepared_wrapper(prepared);
+			if (!prepared) {
+				throw IOException("%s", PostgresQueryErrorMessage(nullptr, conn, "source_prepare", sql));
+			}
+			if (PQresultStatus(prepared) != PGRES_COMMAND_OK) {
+				throw IOException("%s", PostgresQueryErrorMessage(prepared, conn, "source_prepare", sql));
+			}
+			// use describe_prepared
+			describe_prepared = PQdescribePrepared(conn, "");
+			describe_wrapper = make_uniq<PostgresResult>(describe_prepared);
+			if (!describe_prepared || PQresultStatus(describe_prepared) != PGRES_COMMAND_OK) {
+				throw IOException("%s", PostgresQueryErrorMessage(describe_prepared, conn, "source_describe", sql));
+			}
+			auto nfields = PQnfields(describe_prepared);
+			if (nfields <= 0) {
+				throw BinderException("No fields returned by query \"%s\" - the query must "
+				                      "be a SELECT statement that returns "
+				                      "at least one column",
+				                      sql);
+			}
+			// Describe never executes the user query. Resolve declared dimensions and
+			// real type names using only catalog identities supplied by libpq, on the
+			// same source connection. Expressions have no reliable declared shape.
+			string fields;
+			for (idx_t c = 0; c < nfields; c++) {
+				if (c) {
+					fields += ",";
+				}
+				fields += "(" + to_string(c) + "," + to_string(PQftype(describe_prepared, c)) + "::oid," +
+				          to_string(PQftable(describe_prepared, c)) + "::oid," +
+				          to_string(PQftablecol(describe_prepared, c)) + ")";
+			}
+			metadata = con.Query("SELECT f.i, t.typname, n.nspname, coalesce(a.attndims,0), CASE WHEN "
+			                     "t.typelem<>0 AND t.typlen=-1 THEN 1 ELSE 0 END, t.typlen, t.typelem "
+			                     "FROM (VALUES " +
+			                     fields +
+			                     ") AS f(i,type_oid,relation_oid,attribute_number) "
+			                     "JOIN pg_catalog.pg_type t ON t.oid=f.type_oid "
+			                     "JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace "
+			                     "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=f.relation_oid "
+			                     "AND a.attnum=f.attribute_number AND NOT a.attisdropped ORDER BY f.i");
+			if (cancel_guard.WasCancelled()) {
+				throw InterruptException();
+			}
+		} catch (...) {
+			if (cancel_guard.WasCancelled()) {
+				throw InterruptException();
+			}
+			throw;
+		}
 	}
 	auto nfields = PQnfields(describe_prepared);
-	if (nfields <= 0) {
-		throw BinderException("No fields returned by query \"%s\" - the query must "
-		                      "be a SELECT statement that returns "
-		                      "at least one column",
-		                      sql);
-	}
-	// Describe never executes the user query. Resolve declared dimensions and
-	// real type names using only catalog identities supplied by libpq, on the
-	// same source connection. Expressions have no reliable declared shape.
-	string fields;
-	for (idx_t c = 0; c < nfields; c++) {
-		if (c) {
-			fields += ",";
-		}
-		fields += "(" + to_string(c) + "," + to_string(PQftype(describe_prepared, c)) + "::oid," +
-		          to_string(PQftable(describe_prepared, c)) + "::oid," + to_string(PQftablecol(describe_prepared, c)) +
-		          ")";
-	}
-	auto metadata = con.Query("SELECT f.i, t.typname, n.nspname, coalesce(a.attndims,0), CASE WHEN "
-	                          "t.typelem<>0 AND t.typlen=-1 THEN 1 ELSE 0 END, t.typlen, t.typelem "
-	                          "FROM (VALUES " +
-	                          fields +
-	                          ") AS f(i,type_oid,relation_oid,attribute_number) "
-	                          "JOIN pg_catalog.pg_type t ON t.oid=f.type_oid "
-	                          "JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace "
-	                          "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid=f.relation_oid "
-	                          "AND a.attnum=f.attribute_number AND NOT a.attisdropped ORDER BY f.i");
 	if (metadata->Count() != idx_t(nfields)) {
 		throw BinderException("Could not resolve all postgres_query result types");
 	}
@@ -115,7 +133,10 @@ static unique_ptr<FunctionData> PGQueryBind(ClientContext &context, TableFunctio
 		// resolver as attached scans (including enums, domains and composites).
 		if (type_schema_name != "pg_catalog" && !PostgresUtils::IsKingbaseOracleDate(type_data) &&
 		    !IsKingbaseOracleDateArrayMetadata(type_data.type_name, type_data.type_schema, type_data.type_oid,
-		                                       type_data.elem_oid)) {
+		                                       type_data.elem_oid) &&
+		    !PostgresUtils::IsKingbaseDatetime(type_data) &&
+		    !IsKingbaseDatetimeArrayMetadata(type_data.type_name, type_data.type_schema, type_data.type_oid,
+		                                     type_data.elem_oid)) {
 			auto schema = pg_catalog.GetSchema(context, Identifier(type_schema_name), OnEntryNotFound::RETURN_NULL);
 			if (schema) {
 				type_schema = &schema->Cast<PostgresSchemaEntry>();

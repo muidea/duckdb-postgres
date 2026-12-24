@@ -1,4 +1,5 @@
 #include "duckdb.hpp"
+#include "fqe_fetch_metrics.hpp"
 
 #include <libpq-fe.h>
 
@@ -10,6 +11,7 @@
 #include "duckdb/planner/table_filter_set.hpp"
 #include "postgres_filter_pushdown.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_cancel_guard.hpp"
 #include "postgres_result.hpp"
 #include "postgres_binary_reader.hpp"
 #include "postgres_text_reader.hpp"
@@ -31,6 +33,8 @@ struct PostgresLocalState : public LocalTableFunctionState {
 	TableFilterSet *filters;
 	string col_names;
 	PostgresConnection connection;
+	PGconn *cancel_conn = nullptr;
+	SharedPGCancel cancel_handle;
 	idx_t batch_idx = 0;
 	PostgresPoolConnection pool_connection;
 	unique_ptr<PostgresResultReader> reader;
@@ -338,11 +342,22 @@ static unique_ptr<LocalTableFunctionState> GetLocalState(ClientContext &context,
                                                          PostgresGlobalState &gstate);
 
 static void PostgresScanConnect(PostgresConnection &conn, const string &snapshot, bool transaction_read_only,
-                                PostgresIsolationLevel isolation_level) {
-	conn.Execute(PostgresTransaction::GetBeginTransactionQuery(isolation_level, transaction_read_only));
-	if (!snapshot.empty()) {
-		D_ASSERT(isolation_level != PostgresIsolationLevel::READ_COMMITTED);
-		conn.Query(StringUtil::Format("SET TRANSACTION SNAPSHOT '%s'", snapshot));
+                                PostgresIsolationLevel isolation_level, ClientContext *context = nullptr) {
+	PostgresCancelGuard cancel_guard(context, conn.GetConn());
+	try {
+		conn.Execute(PostgresTransaction::GetBeginTransactionQuery(isolation_level, transaction_read_only));
+		if (!snapshot.empty()) {
+			D_ASSERT(isolation_level != PostgresIsolationLevel::READ_COMMITTED);
+			conn.Query(StringUtil::Format("SET TRANSACTION SNAPSHOT '%s'", snapshot));
+		}
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+	} catch (...) {
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
+		throw;
 	}
 }
 
@@ -359,7 +374,7 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 	} else {
 		auto con = PostgresConnection::Open(bind_data.dsn);
 		if (bind_data.use_transaction) {
-			PostgresScanConnect(con, string(), true, PostgresIsolationLevel::REPEATABLE_READ);
+			PostgresScanConnect(con, string(), true, PostgresIsolationLevel::REPEATABLE_READ, &context);
 		}
 		result->SetConnection(std::move(con));
 	}
@@ -389,7 +404,18 @@ static unique_ptr<GlobalTableFunctionState> PostgresInitGlobalState(ClientContex
 		result->collection->InitializeScan(result->scan_state);
 	} else {
 		// we create a transaction here, and get the snapshot id to enable transaction-safe parallelism
-		PostgresGetSnapshot(bind_data.version, bind_data, *result);
+		PostgresCancelGuard cancel_guard(&context, result->GetConnection().GetConn());
+		try {
+			PostgresGetSnapshot(bind_data.version, bind_data, *result);
+		} catch (...) {
+			if (cancel_guard.WasCancelled()) {
+				throw InterruptException();
+			}
+			throw;
+		}
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
+		}
 	}
 	return std::move(result);
 }
@@ -437,13 +463,13 @@ bool PostgresGlobalState::TryOpenNewConnection(ClientContext &context, PostgresL
 		lstate.connection = PostgresConnection(lstate.pool_connection.GetConnection().GetConnection());
 		if (bind_data.use_transaction) {
 			PostgresScanConnect(lstate.connection, snapshot, pg_catalog->transaction_read_only,
-			                    pg_catalog->isolation_level);
+			                    pg_catalog->isolation_level, &context);
 		}
 	} else {
 		lstate.connection = PostgresConnection::Open(bind_data.dsn);
 		if (bind_data.use_transaction) {
 			PostgresScanConnect(lstate.connection, snapshot, true,
-			                    PostgresIsolationLevel::REPEATABLE_READ);
+			                    PostgresIsolationLevel::REPEATABLE_READ, &context);
 		}
 	}
 	return true;
@@ -487,22 +513,41 @@ void PostgresLocalState::ScanChunk(ClientContext &context, const PostgresBindDat
 			reader = make_uniq<PostgresBinaryReader>(connection, column_ids, bind_data);
 		}
 	}
-	while (true) {
-		if (done && !PostgresParallelStateNext(context, &bind_data, *this, gstate)) {
-			return;
+	auto current_conn = connection.GetConn();
+	if (cancel_conn != current_conn) {
+		cancel_handle = MakeSharedPGCancel(current_conn);
+		cancel_conn = current_conn;
+	}
+	PostgresCancelGuard cancel_guard(&context, cancel_handle);
+	try {
+		while (true) {
+			if (cancel_guard.WasCancelled()) {
+				throw InterruptException();
+			}
+			if (done && !PostgresParallelStateNext(context, &bind_data, *this, gstate)) {
+				return;
+			}
+			if (!exec) {
+				reader->BeginCopy(sql);
+				exec = true;
+			}
+			auto read_result = reader->Read(output);
+			if (cancel_guard.WasCancelled()) {
+				throw InterruptException();
+			}
+			if (read_result == PostgresReadResult::FINISHED) {
+				done = true;
+				continue;
+			}
+			if (output.size() == STANDARD_VECTOR_SIZE) {
+				return;
+			}
 		}
-		if (!exec) {
-			reader->BeginCopy(sql);
-			exec = true;
+	} catch (...) {
+		if (cancel_guard.WasCancelled()) {
+			throw InterruptException();
 		}
-		auto read_result = reader->Read(output);
-		if (read_result == PostgresReadResult::FINISHED) {
-			done = true;
-			continue;
-		}
-		if (output.size() == STANDARD_VECTOR_SIZE) {
-			return;
-		}
+		throw;
 	}
 }
 
@@ -512,10 +557,12 @@ static void PostgresScan(ClientContext &context, TableFunctionInput &data, DataC
 
 	if (gstate.collection) {
 		gstate.collection->Scan(gstate.scan_state, output);
+		FQERecordFetchMetrics(context, "fqe_postgres_fetch_metrics", output);
 		return;
 	}
 	auto &local_state = data.local_state->Cast<PostgresLocalState>();
 	local_state.ScanChunk(context, bind_data, gstate, output);
+	FQERecordFetchMetrics(context, "fqe_postgres_fetch_metrics", output);
 }
 
 static OperatorPartitionData PostgresGetPartitionData(ClientContext &context, TableFunctionGetPartitionInput &input) {

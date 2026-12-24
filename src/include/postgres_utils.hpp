@@ -65,6 +65,7 @@ public:
 	static PGconn *PGConnect(const string &dsn);
 	static bool ConfigureSessionTemporalSettings(PGconn *conn, string *error_message = nullptr);
 	static bool IsKingbaseOracleDate(const PostgresTypeData &input);
+	static bool IsKingbaseDatetime(const PostgresTypeData &input);
 
 	static LogicalType ToPostgresType(const LogicalType &input);
 	static LogicalType TypeToLogicalType(optional_ptr<PostgresTransaction> transaction,

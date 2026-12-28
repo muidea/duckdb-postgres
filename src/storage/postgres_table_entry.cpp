@@ -6,6 +6,7 @@
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "postgres_scanner.hpp"
+#include "postgres_type_oids.hpp"
 
 namespace duckdb {
 
@@ -64,6 +65,19 @@ void PostgresTableEntry::BindUpdateConstraints(Binder &binder, LogicalGet &, Log
 	update.update_is_del_and_insert = false;
 }
 
+static bool HasNonPushablePostgresFilterType(const PostgresType &type) {
+	if (type.info == PostgresTypeAnnotation::NUMERIC_AS_TEXT || type.info == PostgresTypeAnnotation::JSONB ||
+	    type.oid == JSONOID || type.oid == JSONBOID) {
+		return true;
+	}
+	for (const auto &child : type.children) {
+		if (HasNonPushablePostgresFilterType(child)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
 	auto &pg_catalog = catalog.Cast<PostgresCatalog>();
 	auto &transaction = Transaction::Get(context, catalog).Cast<PostgresTransaction>();
@@ -88,6 +102,25 @@ TableFunction PostgresTableEntry::GetScanFunction(ClientContext &context, unique
 	Value filter_pushdown;
 	if (context.TryGetCurrentSetting("pg_experimental_filter_pushdown", filter_pushdown)) {
 		function.filter_pushdown = BooleanValue::Get(filter_pushdown);
+	}
+	if (function.filter_pushdown) {
+		for (const auto &column : columns.Logical()) {
+			const auto &col_type = column.GetType();
+			if (col_type.IsJSONType() ||
+			    (col_type.id() == LogicalTypeId::VARCHAR &&
+			     StringType::GetCollation(col_type) == "postgres_exact_numeric")) {
+				function.filter_pushdown = false;
+				break;
+			}
+		}
+	}
+	if (function.filter_pushdown) {
+		for (const auto &pg_type : postgres_types) {
+			if (HasNonPushablePostgresFilterType(pg_type)) {
+				function.filter_pushdown = false;
+				break;
+			}
+		}
 	}
 	return function;
 }

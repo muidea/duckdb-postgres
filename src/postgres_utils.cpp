@@ -209,7 +209,10 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
 	} else if (pgtypename == "char" || pgtypename == "bpchar") {
 		postgres_type.info = PostgresTypeAnnotation::FIXED_LENGTH_CHAR;
 		return LogicalType::VARCHAR;
-	} else if (pgtypename == "varchar" || pgtypename == "text" || pgtypename == "json") {
+	} else if (pgtypename == "varchar" || pgtypename == "text") {
+		return LogicalType::VARCHAR;
+	} else if (pgtypename == "json") {
+		postgres_type.oid = type_info.type_oid ? type_info.type_oid : JSONOID;
 		return LogicalType::VARCHAR;
 	} else if (pgtypename == "jsonb") {
 		postgres_type.info = PostgresTypeAnnotation::JSONB;

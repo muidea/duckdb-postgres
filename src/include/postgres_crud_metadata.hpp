@@ -16,7 +16,8 @@ static const char *FQE_POSTGRES_METADATA_SQL = R"FQEMETA(SELECT pg_catalog.left(
  SELECT x.oid, pg_catalog.json_build_object(
  'oid', x.oid::pg_catalog.int8, 'version', x.xmin::pg_catalog.text,
  'index_oid', x.conindid::pg_catalog.int8, 'type', x.contype,
- 'ordinary', x.contype IN ('p','u') AND x.conrelid=c.oid AND x.confrelid=0
+ 'ordinary', ((x.contype IN ('p','u','c') AND x.conrelid=c.oid AND x.confrelid=0)
+ OR (x.contype='f' AND (x.conrelid=c.oid OR x.confrelid=c.oid) AND x.confupdtype IN ('a','r') AND x.confdeltype IN ('a','r')))
  AND NOT x.condeferrable AND NOT x.condeferred AND x.convalidated AND x.conislocal
  AND x.coninhcount=0 AND x.conparentid=0,
  'catalog_row', pg_catalog.row_to_json(x)::pg_catalog.text) AS fact
@@ -43,7 +44,7 @@ static const char *FQE_POSTGRES_METADATA_SQL = R"FQEMETA(SELECT pg_catalog.left(
  FROM pg_catalog.pg_index x JOIN pg_catalog.pg_class ic ON ic.oid=x.indexrelid
  JOIN pg_catalog.pg_am am ON am.oid=ic.relam WHERE x.indrelid=c.oid
  ORDER BY x.indexrelid LIMIT 257) f), '[]'::pg_catalog.json),
- 'triggers', EXISTS(SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid=c.oid),
+ 'triggers', EXISTS(SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid=c.oid AND NOT (x.tgisinternal AND x.tgconstraint<>0 AND x.tgenabled='O' AND EXISTS(SELECT 1 FROM pg_catalog.pg_constraint kc WHERE kc.oid=x.tgconstraint AND kc.contype='f'))),
  'rules', EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite x WHERE x.ev_class=c.oid),
  'columns', COALESCE((SELECT pg_catalog.json_agg(a.fact ORDER BY a.num) FROM (
  SELECT a.attnum AS num, pg_catalog.json_build_object(

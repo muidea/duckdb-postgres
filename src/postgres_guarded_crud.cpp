@@ -141,7 +141,6 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
         "c.xmin::pg_catalog.text,c.relkind::text,"
         "CASE WHEN n.nspname LIKE 'pg_temp%' OR n.nspname LIKE 'pg_toast_temp%' THEN 't' ELSE 'p' END,"
         "EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid)::text,"
-        "EXISTS(SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid=c.oid)::text,"
         "EXISTS(SELECT 1 FROM pg_catalog.pg_rewrite x WHERE x.ev_class=c.oid)::text,"
         "pg_catalog.current_setting('server_encoding'),coalesce(c.relstorage::text,''),"
         "coalesce(p.localoid::text,''),coalesce(p.attrnums::text,''),coalesce(p.xmin::pg_catalog.text,''),"
@@ -160,12 +159,12 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
         throw IOException("guarded target table unavailable");
     }
     const string rel_oid = CRUDText(rel.get(), 0, 4);
-    const string dist_localoid = CRUDText(rel.get(), 0, 15);
-    const string dist_attrnums = CRUDText(rel.get(), 0, 16);
-    const string dist_xmin = CRUDText(rel.get(), 0, 17);
-    const string num_segments = CRUDText(rel.get(), 0, 18);
-    string product_facts = "{\"encoding\":" + QuoteJSON(CRUDText(rel.get(), 0, 13)) +
-                           ",\"storage\":" + QuoteJSON(CRUDText(rel.get(), 0, 14)) +
+    const string dist_localoid = CRUDText(rel.get(), 0, 14);
+    const string dist_attrnums = CRUDText(rel.get(), 0, 15);
+    const string dist_xmin = CRUDText(rel.get(), 0, 16);
+    const string num_segments = CRUDText(rel.get(), 0, 17);
+    string product_facts = "{\"encoding\":" + QuoteJSON(CRUDText(rel.get(), 0, 12)) +
+                           ",\"storage\":" + QuoteJSON(CRUDText(rel.get(), 0, 13)) +
                            ",\"legacy_catalog\":true";
     if (!dist_localoid.empty() && !dist_xmin.empty()) {
         string dist_row = "{\"localoid\":" + QuoteJSON(dist_localoid) +
@@ -194,7 +193,12 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
         "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::regclass AND attname='indisvalid' AND NOT attisdropped),"
         "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_index'::regclass AND attname='indisready' AND NOT attisdropped),"
         "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_constraint'::regclass AND attname='conislocal' AND NOT attisdropped),"
-        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_constraint'::regclass AND attname='coninhcount' AND NOT attisdropped)"));
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_constraint'::regclass AND attname='coninhcount' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_constraint'::regclass AND attname='convalidated' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_trigger'::regclass AND attname='tgisinternal' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_trigger'::regclass AND attname='tgisconstraint' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_trigger'::regclass AND attname='tgconstraint' AND NOT attisdropped),"
+        "EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='pg_catalog.pg_trigger'::regclass AND attname='tgenabled' AND NOT attisdropped)"));
     if (!idx_probe || PQresultStatus(idx_probe.get()) != PGRES_TUPLES_OK || PQntuples(idx_probe.get()) != 1) {
         source = SourceError(idx_probe.get(), GREENPLUM_CRUD_PRODUCT);
         if (error.empty()) error = ErrorState(idx_probe.get());
@@ -204,8 +208,26 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
     const string indready_expr = CRUDFlag(idx_probe.get(), 0, 1) ? "x.indisready::text" : "'true'::text";
     const string conislocal_expr = CRUDFlag(idx_probe.get(), 0, 2) ? "x.conislocal::text" : "'true'::text";
     const string coninhcount_expr = CRUDFlag(idx_probe.get(), 0, 3) ? "x.coninhcount::text" : "'0'::text";
+    const string convalidated_expr = CRUDFlag(idx_probe.get(), 0, 4) ? "x.convalidated::text" : "'true'::text";
+    const bool has_tgisinternal = CRUDFlag(idx_probe.get(), 0, 5);
+    const bool has_tgisconstraint = CRUDFlag(idx_probe.get(), 0, 6);
+    const bool has_tgconstraint = CRUDFlag(idx_probe.get(), 0, 7);
+    const bool has_tgenabled = CRUDFlag(idx_probe.get(), 0, 8);
 
     const char *oid_args[] = {rel_oid.c_str()};
+    string trig_sql = "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger x WHERE x.tgrelid=$1::oid";
+    if (has_tgconstraint && has_tgenabled && (has_tgisinternal || has_tgisconstraint)) {
+        const string internal_flag = has_tgisinternal ? "x.tgisinternal" : "x.tgisconstraint";
+        trig_sql += " AND NOT (" + internal_flag + " AND x.tgconstraint<>0 AND x.tgenabled::text IN ('O','t','true') AND EXISTS(SELECT 1 FROM pg_catalog.pg_constraint kc WHERE kc.oid=x.tgconstraint AND kc.contype='f'))";
+    }
+    trig_sql += ")::text";
+    auto trig_res = wrap(PQexecParams(raw, trig_sql.c_str(), 1, nullptr, oid_args, nullptr, nullptr, 0));
+    if (!trig_res || PQresultStatus(trig_res.get()) != PGRES_TUPLES_OK || PQntuples(trig_res.get()) != 1) {
+        source = SourceError(trig_res.get(), GREENPLUM_CRUD_PRODUCT);
+        if (error.empty()) error = ErrorState(trig_res.get());
+        throw IOException("guarded descriptor unavailable");
+    }
+    const bool has_triggers = CRUDFlag(trig_res.get(), 0, 0);
     const string idx_sql =
         "SELECT x.indexrelid::pg_catalog.text,ic.relname::text,"
         "ic.xmin::pg_catalog.text || ':' || x.xmin::pg_catalog.text,"
@@ -283,7 +305,8 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
         "AND d.refobjid=x.oid AND d.deptype='i' ORDER BY d.objid LIMIT 1),'0'),"
         "x.contype::text,x.conrelid::pg_catalog.text,x.confrelid::pg_catalog.text,"
         "x.condeferrable::text,x.condeferred::text," + conislocal_expr + "," + coninhcount_expr + ","
-        "x.conname::text,coalesce(x.conkey::text,''),coalesce(x.confkey::text,'') "
+        "x.conname::text,coalesce(x.conkey::text,''),coalesce(x.confkey::text,''),"
+        "coalesce(x.confupdtype::text,''),coalesce(x.confdeltype::text,'')," + convalidated_expr + " "
         "FROM pg_catalog.pg_constraint x WHERE x.conrelid=$1::oid OR x.confrelid=$1::oid "
         "ORDER BY x.oid LIMIT 257";
     auto con_res = wrap(PQexecParams(raw, con_sql.c_str(), 1, nullptr, oid_args, nullptr, nullptr, 0));
@@ -309,6 +332,9 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
         const string cname = CRUDText(con_res.get(), i, 10);
         const string conkey_str = CRUDText(con_res.get(), i, 11);
         const string confkey_str = CRUDText(con_res.get(), i, 12);
+        const string confupdtype = CRUDText(con_res.get(), i, 13);
+        const string confdeltype = CRUDText(con_res.get(), i, 14);
+        const bool convalidated = CRUDFlag(con_res.get(), i, 15);
         if (cindex_oid == "0" && (ctype == "p" || ctype == "u") && conrelid == rel_oid) {
             auto conkeys = ParseIntTokens(conkey_str);
             for (const auto &idx : legacy_indexes) {
@@ -318,13 +344,20 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
                 }
             }
         }
-        const bool ordinary = (ctype == "p" || ctype == "u") && conrelid == rel_oid && confrelid == "0" &&
-                              !deferrable && !deferred && is_local && inhcount == 0;
+        const bool ordinary_key_or_check = (ctype == "p" || ctype == "u" || ctype == "c") && conrelid == rel_oid && confrelid == "0";
+        const bool ordinary_fk = ctype == "f" && (conrelid == rel_oid || confrelid == rel_oid) &&
+                                 (confupdtype == "a" || confupdtype == "r") &&
+                                 (confdeltype == "a" || confdeltype == "r");
+        const bool ordinary = (ordinary_key_or_check || ordinary_fk) &&
+                              !deferrable && !deferred && convalidated && is_local && inhcount == 0;
         const string catalog_row = "{\"oid\":" + coid + ",\"conname\":" + QuoteJSON(cname) +
                                    ",\"contype\":" + QuoteJSON(ctype) +
                                    ",\"conrelid\":" + conrelid + ",\"confrelid\":" + confrelid +
+                                   ",\"confupdtype\":" + QuoteJSON(confupdtype) +
+                                   ",\"confdeltype\":" + QuoteJSON(confdeltype) +
                                    ",\"condeferrable\":" + string(deferrable ? "true" : "false") +
                                    ",\"condeferred\":" + string(deferred ? "true" : "false") +
+                                   ",\"convalidated\":" + string(convalidated ? "true" : "false") +
                                    ",\"conislocal\":" + string(is_local ? "true" : "false") +
                                    ",\"coninhcount\":" + std::to_string(inhcount) +
                                    ",\"conkey\":" + QuoteJSON(conkey_str) +
@@ -413,8 +446,8 @@ static string BuildLegacyGreenplumCRUDDescriptor(PGconn *raw, const string &sche
     out += ",\"indexes\":" + string(idx_rows > 0 ? "true" : "false");
     out += ",\"constraint_facts\":" + constraint_facts_json;
     out += ",\"index_facts\":" + index_facts_json;
-    out += ",\"triggers\":" + string(CRUDFlag(rel.get(), 0, 11) ? "true" : "false");
-    out += ",\"rules\":" + string(CRUDFlag(rel.get(), 0, 12) ? "true" : "false");
+    out += ",\"triggers\":" + string(has_triggers ? "true" : "false");
+    out += ",\"rules\":" + string(CRUDFlag(rel.get(), 0, 11) ? "true" : "false");
     out += ",\"columns\":" + cols_json + "}";
     if (out.size() > 1048576) {
         error = "54000";
